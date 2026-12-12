@@ -13,11 +13,28 @@ use preview::{CaptureController, PreviewEvent};
 const APP_ID: &str = "com.github.pfalkingham.face-auth-gtk";
 const ENROLL_FRAMES: usize = 5;
 
-// Absolute paths: pkexec resolves a bare name against the *caller's* PATH, and
-// these always install to /usr/local/bin even when the GUI itself went to
-// ~/.local/bin on an immutable system.
-const FACE_ENROLL_BIN: &str = "/usr/local/bin/face-enroll";
-const FACE_AUTH_BIN: &str = "/usr/local/bin/face-auth";
+/// Locate a privileged helper.
+///
+/// pkexec resolves a bare name against the *caller's* PATH, so pass an absolute
+/// path. Prefer the copy installed next to this GUI (distro packages put the
+/// whole suite in /usr/bin), then the /usr/local layout deploy.sh uses.
+fn helper_binary(name: &str) -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    for dir in ["/usr/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
+    format!("/usr/local/bin/{name}")
+}
 
 struct GuiState {
     controller: RefCell<CaptureController>,
@@ -360,21 +377,25 @@ impl PrivilegedAction {
     fn command(self, user: &str) -> Vec<String> {
         match self {
             PrivilegedAction::Enroll => vec![
-                FACE_ENROLL_BIN.into(),
+                helper_binary("face-enroll"),
                 "--user".into(),
                 user.into(),
                 "--frames".into(),
                 ENROLL_FRAMES.to_string(),
             ],
             PrivilegedAction::Improve => vec![
-                FACE_ENROLL_BIN.into(),
+                helper_binary("face-enroll"),
                 "--user".into(),
                 user.into(),
                 "--frames".into(),
                 ENROLL_FRAMES.to_string(),
                 "--improve".into(),
             ],
-            PrivilegedAction::Test => vec![FACE_AUTH_BIN.into(), "--verify".into(), user.into()],
+            PrivilegedAction::Test => vec![
+                helper_binary("face-auth"),
+                "--verify".into(),
+                user.into(),
+            ],
         }
     }
 
