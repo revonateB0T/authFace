@@ -136,18 +136,28 @@ impl FaceAuthConfig {
     /// permissive threshold, or repoint `embeddings_dir` at a directory it
     /// controls, and turn their next `sudo` into root.
     pub fn load_for_auth(username: &str) -> Result<Self> {
-        let mut builder = Config::builder();
-        let system_config = PathBuf::from(SYSTEM_CONFIG_PATH);
-        if system_config.exists() {
-            builder = builder.add_source(File::from(system_config));
-        }
-        let mut config: FaceAuthConfig = builder.build()?.try_deserialize()?;
-        config.validate().context("invalid system config")?;
+        let mut config = Self::load_system()?;
 
         if let Some(overlay) = load_user_overlay(username) {
             config.apply_user_overlay(&overlay);
         }
 
+        Ok(config)
+    }
+
+    /// System policy only.
+    ///
+    /// Used by the root-owned worker behind `authfaced`, which authenticates
+    /// arbitrary users: neither the caller's environment nor a per-user config
+    /// may change what is compared against what.
+    pub fn load_system() -> Result<Self> {
+        let mut builder = Config::builder();
+        let system_config = PathBuf::from(SYSTEM_CONFIG_PATH);
+        if system_config.exists() {
+            builder = builder.add_source(File::from(system_config));
+        }
+        let config: FaceAuthConfig = builder.build()?.try_deserialize()?;
+        config.validate().context("invalid system config")?;
         Ok(config)
     }
 

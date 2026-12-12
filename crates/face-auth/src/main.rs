@@ -5,12 +5,15 @@
 //! reads from its environment is attacker-influenced except `PAM_USER`, which
 //! `pam_exec` sets from the PAM handle itself.
 
-use face_auth_core::{user, FaceAuth, FaceAuthConfig};
+use face_auth_core::{user, FaceAuth, FaceAuthConfig, ScanOutcome, ScanStatus};
 use std::env;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, BufRead, BufWriter, Stdout, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -89,6 +92,129 @@ fn fail_setup(msg: &str) -> ! {
     std::process::exit(1)
 }
 
+enum WorkerCommand {
+    Verify(String),
+}
+
+type WorkerOutput = Arc<Mutex<BufWriter<Stdout>>>;
+
+fn write_worker_line(output: &WorkerOutput, line: &str) -> io::Result<()> {
+    let mut output = output
+        .lock()
+        .map_err(|_| io::Error::other("worker output lock poisoned"))?;
+    writeln!(output, "{line}")?;
+    output.flush()
+}
+
+fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 255
+        && user != "."
+        && user != ".."
+        && user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+/// Long-running worker behind `authfaced`.
+///
+/// Line protocol on stdin/stdout: `READY` once the models are loaded,
+/// `START <user>` to begin a scan, `STOP` to cancel one. Each scan answers
+/// with any number of `STATUS ...` lines and exactly one `RESULT ...` line.
+fn system_worker() -> anyhow::Result<()> {
+    let config = FaceAuthConfig::load_system()?;
+    let scan_duration = config.scan_duration_ms();
+    let scan_interval = config.scan_interval_ms();
+    let mut auth = FaceAuth::new(config)?;
+    let stdin = io::stdin();
+    let output = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
+    let active = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (command_tx, command_rx) = mpsc::channel();
+
+    write_worker_line(&output, "READY")?;
+
+    let worker_output = output.clone();
+    let worker_active = active.clone();
+    let worker_cancel = cancel.clone();
+    let worker_thread = thread::spawn(move || {
+        while let Ok(WorkerCommand::Verify(user)) = command_rx.recv() {
+            let mut last_status = None;
+            let mut mismatch_reported = false;
+            let outcome = auth.authenticate_scan_with_control(
+                &user,
+                scan_duration,
+                scan_interval,
+                || worker_cancel.load(Ordering::Acquire),
+                |status| {
+                    // A mismatch repeats every frame; report it once.
+                    if status == ScanStatus::FaceMismatch {
+                        if mismatch_reported {
+                            return;
+                        }
+                        mismatch_reported = true;
+                    } else if last_status == Some(status) {
+                        return;
+                    }
+                    last_status = Some(status);
+                    let line = match status {
+                        ScanStatus::NoFace => "STATUS NO_FACE",
+                        ScanStatus::FaceDetected => "STATUS FACE_DETECTED",
+                        ScanStatus::FaceMismatch => "STATUS FACE_MISMATCH",
+                    };
+                    let _ = write_worker_line(&worker_output, line);
+                },
+            );
+
+            let response = match outcome {
+                Ok(ScanOutcome::Match) => "RESULT OK",
+                Ok(ScanOutcome::NoMatch) => "RESULT NO_MATCH",
+                Ok(ScanOutcome::Canceled) => "RESULT CANCELED",
+                Err(error) => {
+                    eprintln!("Auth error for user '{}': {}", user, error);
+                    "RESULT ERROR"
+                }
+            };
+            let _ = write_worker_line(&worker_output, response);
+            worker_active.store(false, Ordering::Release);
+        }
+    });
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if let Some(user) = line.strip_prefix("START ") {
+            if !valid_user(user) {
+                write_worker_line(&output, "RESULT ERROR")?;
+                continue;
+            }
+            if active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                write_worker_line(&output, "RESULT BUSY")?;
+                continue;
+            }
+            cancel.store(false, Ordering::Release);
+            if command_tx
+                .send(WorkerCommand::Verify(user.to_string()))
+                .is_err()
+            {
+                active.store(false, Ordering::Release);
+                write_worker_line(&output, "RESULT ERROR")?;
+            }
+        } else if line == "STOP" {
+            cancel.store(true, Ordering::Release);
+        } else {
+            write_worker_line(&output, "RESULT ERROR")?;
+        }
+    }
+
+    cancel.store(true, Ordering::Release);
+    drop(command_tx);
+    let _ = worker_thread.join();
+    Ok(())
+}
+
 /// Interactive verification against a stored template. Prints a human-readable
 /// result and exits 0 on a match, 1 otherwise.
 fn run_verify(name: &str) -> ! {
@@ -142,6 +268,15 @@ fn main() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+
+    // Internal endpoint used by authfaced over a pipe; never a user command.
+    if env::args().nth(1).as_deref() == Some("--system-worker") {
+        if let Err(error) = system_worker() {
+            eprintln!("AuthFace worker error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let t0 = Instant::now();
 
@@ -220,5 +355,22 @@ fn main() {
             write_status(&info, STATUS_FAIL);
             fail_setup(&format!("face authentication error: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_user;
+
+    #[test]
+    fn worker_accepts_only_plain_account_names() {
+        assert!(valid_user("alice"));
+        assert!(valid_user("alice.smith-1_2"));
+        assert!(!valid_user(""));
+        assert!(!valid_user("."));
+        assert!(!valid_user(".."));
+        assert!(!valid_user("alice/bob"));
+        assert!(!valid_user("alice\n"));
+        assert!(!valid_user(&"a".repeat(256)));
     }
 }

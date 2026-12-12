@@ -34,6 +34,40 @@ pub enum EnrollProgress {
     Captured { captured: usize, wanted: usize },
 }
 
+/// Progress reported while a scan runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanStatus {
+    NoFace,
+    FaceDetected,
+    FaceMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanOutcome {
+    Match,
+    NoMatch,
+    Canceled,
+}
+
+/// Sleep in short slices so a cancellation is noticed promptly.
+/// Returns false if the caller cancelled before the duration elapsed.
+fn interruptible_sleep<C>(duration: Duration, should_cancel: &C) -> bool
+where
+    C: Fn() -> bool,
+{
+    let deadline = Instant::now() + duration;
+    loop {
+        if should_cancel() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
 pub struct FaceAuth {
     config: FaceAuthConfig,
     encoder: FaceEncoder,
@@ -106,10 +140,43 @@ impl FaceAuth {
         duration_ms: u64,
         interval_ms: u64,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.authenticate_scan_with_control(
+                user,
+                duration_ms,
+                interval_ms,
+                || false,
+                |_| {},
+            )?,
+            ScanOutcome::Match
+        ))
+    }
+
+    /// Like [`FaceAuth::authenticate_scan`], but cancellable and with progress
+    /// reporting for the daemon's lock-screen indicator.
+    pub fn authenticate_scan_with_control<C, S>(
+        &mut self,
+        user: &str,
+        duration_ms: u64,
+        interval_ms: u64,
+        should_cancel: C,
+        mut report_status: S,
+    ) -> Result<ScanOutcome>
+    where
+        C: Fn() -> bool,
+        S: FnMut(ScanStatus),
+    {
+        if should_cancel() {
+            return Ok(ScanOutcome::Canceled);
+        }
+
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
 
+        if should_cancel() {
+            return Ok(ScanOutcome::Canceled);
+        }
         let mut cam = Camera::open(&self.config.device())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
@@ -118,16 +185,18 @@ impl FaceAuth {
         let mut consecutive_errors = 0u32;
         let mut last_reject: Option<FrameQuality> = None;
 
-        // Wait out the remainder of the interval without overrunning the window.
-        let nap = |deadline: Instant| {
-            let sleep =
-                Duration::from_millis(interval_ms).min(deadline.saturating_duration_since(Instant::now()));
-            if !sleep.is_zero() {
-                std::thread::sleep(sleep);
-            }
+        // Wait out the remainder of the interval without overrunning the window,
+        // returning false as soon as a cancellation arrives.
+        let nap = |deadline: Instant| -> bool {
+            let sleep = Duration::from_millis(interval_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            interruptible_sleep(sleep, &should_cancel)
         };
 
         loop {
+            if should_cancel() {
+                return Ok(ScanOutcome::Canceled);
+            }
             if Instant::now() >= deadline {
                 // If nothing ever reached the detector, say why: "no match" and
                 // "the illuminator never fired" need very different fixes.
@@ -138,7 +207,7 @@ impl FaceAuth {
                     ),
                     None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
                 }
-                return Ok(false);
+                return Ok(ScanOutcome::NoMatch);
             }
 
             frame_num += 1;
@@ -153,7 +222,9 @@ impl FaceAuth {
                     if consecutive_errors >= 3 {
                         return Err(e);
                     }
-                    nap(deadline);
+                    if !nap(deadline) {
+                        return Ok(ScanOutcome::Canceled);
+                    }
                     continue;
                 }
             };
@@ -162,7 +233,10 @@ impl FaceAuth {
             if quality != FrameQuality::Ok {
                 tracing::trace!(frame = frame_num, %quality, "frame rejected");
                 last_reject = Some(quality);
-                nap(deadline);
+                report_status(ScanStatus::NoFace);
+                if !nap(deadline) {
+                    return Ok(ScanOutcome::Canceled);
+                }
                 continue;
             }
 
@@ -174,19 +248,30 @@ impl FaceAuth {
                 self.rotation_mode,
                 &mut self.preferred_rotation,
             )? else {
-                nap(deadline);
+                report_status(ScanStatus::NoFace);
+                if !nap(deadline) {
+                    return Ok(ScanOutcome::Canceled);
+                }
                 continue;
             };
+            report_status(ScanStatus::FaceDetected);
 
             let input = crate::preprocess::preprocess_ir_frame(&frame)?;
             let embedding = self.encoder.encode(input.view())?;
 
-            if verify_embedding(&embedding, &store, self.config.threshold())? {
-                tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
-                return Ok(true);
+            if should_cancel() {
+                return Ok(ScanOutcome::Canceled);
             }
 
-            nap(deadline);
+            if verify_embedding(&embedding, &store, self.config.threshold())? {
+                tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
+                return Ok(ScanOutcome::Match);
+            }
+            report_status(ScanStatus::FaceMismatch);
+
+            if !nap(deadline) {
+                return Ok(ScanOutcome::Canceled);
+            }
         }
     }
 
