@@ -10,6 +10,12 @@ pub const SYSTEM_CONFIG_PATH: &str = "/etc/face-auth.toml";
 /// Default embeddings location. Must stay root-owned and 0700 — see deploy.sh.
 pub const DEFAULT_EMBEDDINGS_DIR: &str = "/var/lib/face-auth";
 
+/// Where the ONNX models may live: distro packages install under `/usr/share`,
+/// while `deploy.sh` uses `/usr/local/share`. Lookup prefers the distro copy
+/// and falls back to the deploy layout, so neither install needs an explicit
+/// `model_path` in the config.
+const MODEL_DIRS: [&str; 2] = ["/usr/share/face-auth", "/usr/local/share/face-auth"];
+
 // Bounds applied to every config source. A threshold near zero accepts any
 // face at all, so the floor is enforced rather than merely documented.
 const THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.3..=1.0;
@@ -61,6 +67,26 @@ fn read_nofollow(path: &Path) -> std::io::Result<String> {
     let mut buf = String::new();
     file.read_to_string(&mut buf)?;
     Ok(buf)
+}
+
+/// Resolve `name` against `dirs`, preferring the first one that contains it.
+/// Falls back to the last directory so a missing model still yields a stable
+/// path for the resulting error message.
+fn resolve_model_file(dirs: &[&Path], name: &str) -> String {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            dirs.last()
+                .expect("at least one model directory")
+                .join(name)
+        })
+        .display()
+        .to_string()
+}
+
+fn default_model_file(name: &str) -> String {
+    resolve_model_file(&[Path::new(MODEL_DIRS[0]), Path::new(MODEL_DIRS[1])], name)
 }
 
 impl FaceAuthConfig {
@@ -212,7 +238,7 @@ impl FaceAuthConfig {
     pub fn model_path(&self) -> String {
         self.model_path
             .clone()
-            .unwrap_or_else(|| "/usr/local/share/face-auth/w600k_mbf.onnx".to_string())
+            .unwrap_or_else(|| default_model_file("w600k_mbf.onnx"))
     }
 
     pub fn capture_timeout_ms(&self) -> i32 {
@@ -231,7 +257,7 @@ impl FaceAuthConfig {
     pub fn detector_model_path(&self) -> String {
         self.detector_model_path
             .clone()
-            .unwrap_or_else(|| "/usr/local/share/face-auth/version-slim-320.onnx".to_string())
+            .unwrap_or_else(|| default_model_file("version-slim-320.onnx"))
     }
 
     pub fn detector_threshold(&self) -> f32 {
@@ -339,8 +365,37 @@ mod tests {
         };
         cfg.apply_user_overlay(&overlay);
         assert_eq!(cfg.embeddings_dir(), PathBuf::from(DEFAULT_EMBEDDINGS_DIR));
-        assert!(cfg.model_path().starts_with("/usr/local/share"));
-        assert!(cfg.detector_model_path().starts_with("/usr/local/share"));
+        assert_eq!(
+            cfg.model_path(),
+            "/usr/local/share/face-auth/w600k_mbf.onnx",
+            "user must not redirect the recognition model"
+        );
+        assert_eq!(
+            cfg.detector_model_path(),
+            default_model_file("version-slim-320.onnx"),
+            "user must not redirect the detector model"
+        );
+    }
+
+    #[test]
+    fn model_lookup_prefers_an_installed_copy() {
+        let base =
+            std::env::temp_dir().join(format!("face-auth-model-dirs-{}", std::process::id()));
+        let distro = base.join("usr/share/face-auth");
+        let deploy = base.join("usr/local/share/face-auth");
+        std::fs::create_dir_all(&distro).unwrap();
+        std::fs::write(distro.join("w600k_mbf.onnx"), b"model").unwrap();
+
+        assert_eq!(
+            resolve_model_file(&[distro.as_path(), deploy.as_path()], "w600k_mbf.onnx"),
+            distro.join("w600k_mbf.onnx").display().to_string()
+        );
+        assert_eq!(
+            resolve_model_file(&[distro.as_path(), deploy.as_path()], "absent.onnx"),
+            deploy.join("absent.onnx").display().to_string()
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

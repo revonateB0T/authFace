@@ -145,6 +145,13 @@ pub fn raw_frame_has_content(frame: &IrFrame) -> bool {
     assess_frame(frame) == FrameQuality::Ok
 }
 
+/// The Ultra-Light detector expects RGB scaled to [-1, 1] with mean 127 and
+/// scale 1/128, matching its training pre-processing. Feeding raw 0..1 shifts
+/// every activation and costs detection accuracy.
+fn normalize_detector_pixel(value: u8) -> f32 {
+    (value as f32 - 127.0) / 128.0
+}
+
 fn preprocess_for_detector(frame: &IrFrame) -> anyhow::Result<tract_ndarray::Array3<f32>> {
     let img_buffer = crate::preprocess::frame_to_luma16(frame)?;
 
@@ -162,9 +169,9 @@ fn preprocess_for_detector(frame: &IrFrame) -> anyhow::Result<tract_ndarray::Arr
     for y in 0..DETECTOR_HEIGHT {
         for x in 0..DETECTOR_WIDTH {
             let pixel = rgb.get_pixel(x as u32, y as u32);
-            array[[0, y, x]] = pixel.0[0] as f32 / 255.0;
-            array[[1, y, x]] = pixel.0[1] as f32 / 255.0;
-            array[[2, y, x]] = pixel.0[2] as f32 / 255.0;
+            array[[0, y, x]] = normalize_detector_pixel(pixel.0[0]);
+            array[[1, y, x]] = normalize_detector_pixel(pixel.0[1]);
+            array[[2, y, x]] = normalize_detector_pixel(pixel.0[2]);
         }
     }
 
@@ -234,5 +241,12 @@ mod tests {
         // A bright but featureless frame must still be rejected.
         let q = assess_frame(&frame8(vec![200; 1024], 32, 32));
         assert!(matches!(q, FrameQuality::TooFlat { .. }), "got {q:?}");
+    }
+
+    #[test]
+    fn detector_input_is_normalised_to_the_models_range() {
+        assert_eq!(normalize_detector_pixel(127), 0.0);
+        assert_eq!(normalize_detector_pixel(255), 1.0);
+        assert!((normalize_detector_pixel(0) + 127.0 / 128.0).abs() < f32::EPSILON);
     }
 }

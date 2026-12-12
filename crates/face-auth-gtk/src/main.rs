@@ -39,6 +39,36 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+/// Build the camera picker's labels and paths.
+///
+/// `enumerate_ir_cameras` only returns nodes it can name as IR and open, which
+/// can omit the configured device — a `/dev/v4l/by-path/...` symlink is the
+/// common case. Keep the configured device selectable and selected so the
+/// picker agrees with what authentication will actually open.
+fn camera_choices(
+    cameras: Vec<(String, String)>,
+    current_device: &str,
+) -> (Vec<String>, Vec<String>) {
+    let (mut display, mut paths): (Vec<String>, Vec<String>) = if cameras.is_empty() {
+        (
+            vec!["No IR camera found".to_string()],
+            vec![current_device.to_string()],
+        )
+    } else {
+        cameras
+            .into_iter()
+            .map(|(path, name)| (format!("{path} ({name})"), path))
+            .unzip()
+    };
+
+    if !paths.iter().any(|path| path == current_device) {
+        display.insert(0, format!("{current_device} (configured IR camera)"));
+        paths.insert(0, current_device.to_string());
+    }
+
+    (display, paths)
+}
+
 fn build_ui(app: &libadwaita::Application) {
     let config = face_auth_core::FaceAuthConfig::load().unwrap_or_default();
     let config_path = config_path();
@@ -85,17 +115,10 @@ fn build_ui(app: &libadwaita::Application) {
         .build();
 
     let cameras = face_auth_core::capture::enumerate_ir_cameras();
-    let (camera_display, camera_paths): (Vec<String>, Vec<String>) = if cameras.is_empty() {
-        (vec!["No IR camera found".to_string()], vec![config.device()])
-    } else {
-        cameras
-            .iter()
-            .map(|(path, name)| (format!("{path} ({name})"), path.clone()))
-            .unzip()
-    };
+    let current_device = config.device();
+    let (camera_display, camera_paths) = camera_choices(cameras, &current_device);
     let camera_refs: Vec<&str> = camera_display.iter().map(|s| s.as_str()).collect();
     let camera_store = gtk4::StringList::new(&camera_refs);
-    let current_device = config.device();
     let device_index = camera_paths
         .iter()
         .position(|d| *d == current_device)
@@ -550,5 +573,42 @@ mod tests {
         assert_eq!(out.matches("threshold =").count(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn camera(path: &str, name: &str) -> (String, String) {
+        (path.to_string(), name.to_string())
+    }
+
+    #[test]
+    fn configured_camera_is_listed_even_when_not_enumerated() {
+        let configured = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:11:1.2-video-index0";
+        let (display, paths) = camera_choices(
+            vec![camera("/dev/video2", "Integrated IR Camera")],
+            configured,
+        );
+
+        assert_eq!(display.len(), 2);
+        assert_eq!(paths[0], configured);
+        assert!(display[0].contains("configured IR camera"));
+        assert_eq!(paths[1], "/dev/video2");
+    }
+
+    #[test]
+    fn enumerated_camera_is_not_listed_twice() {
+        let (display, paths) = camera_choices(
+            vec![camera("/dev/video2", "Integrated IR Camera")],
+            "/dev/video2",
+        );
+
+        assert_eq!(display, vec!["/dev/video2 (Integrated IR Camera)"]);
+        assert_eq!(paths, vec!["/dev/video2"]);
+    }
+
+    #[test]
+    fn empty_enumeration_still_selects_the_configured_camera() {
+        let (display, paths) = camera_choices(Vec::new(), "/dev/video0");
+
+        assert_eq!(display, vec!["No IR camera found"]);
+        assert_eq!(paths, vec!["/dev/video0"]);
     }
 }
