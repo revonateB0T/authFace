@@ -10,6 +10,7 @@ pub mod verify;
 
 pub use crate::capture::Camera;
 pub use crate::config::FaceAuthConfig;
+use crate::capture::{FrameRotation, RotationMode};
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
 use crate::error::FaceAuthError;
 use crate::inference::FaceEncoder;
@@ -37,14 +38,23 @@ pub struct FaceAuth {
     config: FaceAuthConfig,
     encoder: FaceEncoder,
     detector: FaceDetector,
+    rotation_mode: RotationMode,
+    preferred_rotation: Option<FrameRotation>,
 }
 
 impl FaceAuth {
     pub fn new(config: FaceAuthConfig) -> Result<Self> {
         config.validate()?;
+        let rotation_mode = config.rotation()?;
         let encoder = FaceEncoder::new(&config.model_path())?;
         let detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
-        Ok(Self { config, encoder, detector })
+        Ok(Self {
+            config,
+            encoder,
+            detector,
+            rotation_mode,
+            preferred_rotation: None,
+        })
     }
 
     pub fn config(&self) -> &FaceAuthConfig {
@@ -74,9 +84,13 @@ impl FaceAuth {
         let mut frame = frame;
         crate::preprocess::histogram_equalize(&mut frame);
 
-        if !self.detector.detect(&frame)? {
+        let Some(frame) = self.detector.detect_with_rotation(
+            &frame,
+            self.rotation_mode,
+            &mut self.preferred_rotation,
+        )? else {
             return Err(FaceAuthError::NoFaceDetected.into());
-        }
+        };
 
         let input = crate::preprocess::preprocess_ir_frame(&frame)?;
         let embedding = self.encoder.encode(input.view())?;
@@ -155,10 +169,14 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            if !self.detector.detect(&frame)? {
+            let Some(frame) = self.detector.detect_with_rotation(
+                &frame,
+                self.rotation_mode,
+                &mut self.preferred_rotation,
+            )? else {
                 nap(deadline);
                 continue;
-            }
+            };
 
             let input = crate::preprocess::preprocess_ir_frame(&frame)?;
             let embedding = self.encoder.encode(input.view())?;
@@ -203,11 +221,15 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            if !self.detector.detect(&frame)? {
+            let Some(frame) = self.detector.detect_with_rotation(
+                &frame,
+                self.rotation_mode,
+                &mut self.preferred_rotation,
+            )? else {
                 progress(EnrollProgress::NoFace);
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 continue;
-            }
+            };
 
             let input = crate::preprocess::preprocess_ir_frame(&frame)?;
             let embedding = self.encoder.encode(input.view())?;
@@ -297,6 +319,10 @@ mod tests {
     fn config_defaults_are_sane() {
         let config = FaceAuthConfig::default();
         assert_eq!(config.threshold(), 0.6);
+        assert_eq!(
+            config.rotation().unwrap(),
+            RotationMode::Fixed(FrameRotation::Normal)
+        );
         assert!(config.validate().is_ok());
     }
 }

@@ -105,6 +105,39 @@ pub struct IrFrame {
     pub height: u32,
 }
 
+/// How the sensor is mounted relative to the user's face.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameRotation {
+    Normal,
+    Clockwise90,
+    Rotate180,
+    Clockwise270,
+}
+
+impl FrameRotation {
+    pub const ALL: [Self; 4] = [
+        Self::Normal,
+        Self::Clockwise90,
+        Self::Clockwise270,
+        Self::Rotate180,
+    ];
+
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Normal => 0,
+            Self::Clockwise90 => 90,
+            Self::Rotate180 => 180,
+            Self::Clockwise270 => 270,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RotationMode {
+    Auto,
+    Fixed(FrameRotation),
+}
+
 impl IrFrame {
     /// Mean sample value, 0.0–65535.0. Accumulated in f64 because a 640x400
     /// frame sums a quarter of a million terms.
@@ -113,6 +146,46 @@ impl IrFrame {
             return 0.0;
         }
         self.data.iter().map(|&v| v as f64).sum::<f64>() / self.data.len() as f64
+    }
+
+    /// Rotate the frame clockwise, swapping the axes for quarter turns.
+    pub fn rotated(&self, rotation: FrameRotation) -> Self {
+        if rotation == FrameRotation::Normal {
+            return Self {
+                data: self.data.clone(),
+                width: self.width,
+                height: self.height,
+            };
+        }
+
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let (new_width, new_height) = match rotation {
+            FrameRotation::Normal | FrameRotation::Rotate180 => (width, height),
+            FrameRotation::Clockwise90 | FrameRotation::Clockwise270 => (height, width),
+        };
+        let mut data = vec![0; new_width * new_height];
+
+        for y in 0..height {
+            for x in 0..width {
+                let Some(&pixel) = self.data.get(y * width + x) else {
+                    continue;
+                };
+                let (new_x, new_y) = match rotation {
+                    FrameRotation::Normal => (x, y),
+                    FrameRotation::Clockwise90 => (height - 1 - y, x),
+                    FrameRotation::Rotate180 => (width - 1 - x, height - 1 - y),
+                    FrameRotation::Clockwise270 => (y, width - 1 - x),
+                };
+                data[new_y * new_width + new_x] = pixel;
+            }
+        }
+
+        Self {
+            data,
+            width: new_width as u32,
+            height: new_height as u32,
+        }
     }
 }
 
@@ -476,5 +549,34 @@ mod tests {
         assert!(!name_suggests_ir("Logitech BRIO"));
         assert!(!name_suggests_ir("Integrated Webcam"));
         assert!(!name_suggests_ir("Mirror Cam"));
+    }
+
+    fn frame() -> IrFrame {
+        IrFrame {
+            data: vec![1, 2, 3, 4, 5, 6],
+            width: 2,
+            height: 3,
+        }
+    }
+
+    #[test]
+    fn rotates_clockwise_90() {
+        let rotated = frame().rotated(FrameRotation::Clockwise90);
+        assert_eq!((rotated.width, rotated.height), (3, 2));
+        assert_eq!(rotated.data, vec![5, 3, 1, 6, 4, 2]);
+    }
+
+    #[test]
+    fn rotates_180() {
+        let rotated = frame().rotated(FrameRotation::Rotate180);
+        assert_eq!((rotated.width, rotated.height), (2, 3));
+        assert_eq!(rotated.data, vec![6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn rotates_clockwise_270() {
+        let rotated = frame().rotated(FrameRotation::Clockwise270);
+        assert_eq!((rotated.width, rotated.height), (3, 2));
+        assert_eq!(rotated.data, vec![2, 4, 6, 1, 3, 5]);
     }
 }

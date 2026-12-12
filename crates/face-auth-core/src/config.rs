@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::capture::{FrameRotation, RotationMode};
+
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/face-auth.toml";
 
 /// Default embeddings location. Must stay root-owned and 0700 — see deploy.sh.
@@ -35,6 +37,7 @@ pub struct FaceAuthConfig {
     pub detector_threshold: Option<f32>,
     pub scan_duration_ms: Option<u64>,
     pub scan_interval_ms: Option<u64>,
+    pub rotation: Option<String>,
 }
 
 impl Default for FaceAuthConfig {
@@ -49,6 +52,7 @@ impl Default for FaceAuthConfig {
             detector_threshold: Some(0.5),
             scan_duration_ms: Some(5000),
             scan_interval_ms: Some(0),
+            rotation: None,
         }
     }
 }
@@ -281,6 +285,27 @@ impl FaceAuthConfig {
             .unwrap_or(0)
             .clamp(*SCAN_INTERVAL_RANGE.start(), *SCAN_INTERVAL_RANGE.end())
     }
+
+    /// How the camera is mounted: `auto` tries each quarter turn, or a fixed
+    /// clockwise angle from 0/90/180/270.
+    pub fn rotation(&self) -> anyhow::Result<RotationMode> {
+        let value = self
+            .rotation
+            .as_deref()
+            .unwrap_or("normal")
+            .trim()
+            .to_ascii_lowercase();
+        match value.as_str() {
+            "auto" => Ok(RotationMode::Auto),
+            "normal" | "0" => Ok(RotationMode::Fixed(FrameRotation::Normal)),
+            "90" => Ok(RotationMode::Fixed(FrameRotation::Clockwise90)),
+            "180" => Ok(RotationMode::Fixed(FrameRotation::Rotate180)),
+            "270" => Ok(RotationMode::Fixed(FrameRotation::Clockwise270)),
+            _ => anyhow::bail!(
+                "invalid rotation '{value}'; expected auto, normal, 90, 180, or 270"
+            ),
+        }
+    }
 }
 
 /// Read `~/.config/face-auth.toml` for the account being authenticated.
@@ -471,5 +496,23 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(FaceAuthConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn parses_rotation_modes() {
+        let mut config = FaceAuthConfig::default();
+        assert_eq!(
+            config.rotation().unwrap(),
+            RotationMode::Fixed(FrameRotation::Normal)
+        );
+        config.rotation = Some("auto".to_string());
+        assert_eq!(config.rotation().unwrap(), RotationMode::Auto);
+        config.rotation = Some("270".to_string());
+        assert_eq!(
+            config.rotation().unwrap(),
+            RotationMode::Fixed(FrameRotation::Clockwise270)
+        );
+        config.rotation = Some("sideways".to_string());
+        assert!(config.rotation().is_err());
     }
 }

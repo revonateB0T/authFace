@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use face_auth_core::capture::{Camera, IrFrame};
+use face_auth_core::capture::{Camera, FrameRotation, IrFrame, RotationMode};
 use face_auth_core::detector::{assess_frame, FaceDetector, FrameQuality};
 use face_auth_core::preprocess::histogram_equalize;
 
@@ -39,10 +39,16 @@ pub struct CaptureController {
     device: String,
     detector_model: String,
     detector_threshold: f32,
+    rotation_mode: RotationMode,
 }
 
 impl CaptureController {
-    pub fn new(detector_model: &str, detector_threshold: f32, device: &str) -> Self {
+    pub fn new(
+        detector_model: &str,
+        detector_threshold: f32,
+        device: &str,
+        rotation_mode: RotationMode,
+    ) -> Self {
         // Depth 1 with try_send: the UI redraws at its own pace, and a queue
         // that grows faster than it drains only buys latency and memory.
         let (tx, rx) = mpsc::sync_channel(1);
@@ -54,6 +60,7 @@ impl CaptureController {
             device: device.to_string(),
             detector_model: detector_model.to_string(),
             detector_threshold,
+            rotation_mode,
         }
     }
 
@@ -72,9 +79,17 @@ impl CaptureController {
         let device = self.device.clone();
         let detector_model = self.detector_model.clone();
         let detector_threshold = self.detector_threshold;
+        let rotation_mode = self.rotation_mode;
 
         self.thread = Some(thread::spawn(move || {
-            capture_loop(shutdown, tx, device, detector_model, detector_threshold);
+            capture_loop(
+                shutdown,
+                tx,
+                device,
+                detector_model,
+                detector_threshold,
+                rotation_mode,
+            );
         }));
     }
 
@@ -105,6 +120,7 @@ fn capture_loop(
     device: String,
     detector_model: String,
     detector_threshold: f32,
+    rotation_mode: RotationMode,
 ) {
     let mut detector = match FaceDetector::new(&detector_model, detector_threshold) {
         Ok(d) => d,
@@ -122,6 +138,7 @@ fn capture_loop(
     let mut camera: Option<Camera> = None;
     let mut last_detect = Instant::now() - DETECT_INTERVAL;
     let mut face_detected = false;
+    let mut preferred_rotation = None;
 
     while !shutdown.load(Ordering::Relaxed) {
         if camera.is_none() {
@@ -168,14 +185,41 @@ fn capture_loop(
         histogram_equalize(&mut frame);
 
         if last_detect.elapsed() >= DETECT_INTERVAL {
-            // Detection alone answers "is there a face". The old code also ran
-            // the full 512-d encoder here and threw the embedding away.
-            face_detected = detector.detect(&frame).unwrap_or(false);
+            // Detection answers "is there a face" and orients the preview to
+            // whichever quarter turn found one.
+            let oriented = match detector.detect_with_rotation(
+                &frame,
+                rotation_mode,
+                &mut preferred_rotation,
+            ) {
+                Ok(oriented) => oriented,
+                Err(e) => {
+                    eprintln!("preview detection failed: {e}");
+                    None
+                }
+            };
+            face_detected = oriented.is_some();
+            frame = oriented
+                .unwrap_or_else(|| preview_orientation(&frame, rotation_mode, preferred_rotation));
             last_detect = Instant::now();
+        } else {
+            frame = preview_orientation(&frame, rotation_mode, preferred_rotation);
         }
 
         send(&tx, &frame, face_detected);
     }
+}
+
+fn preview_orientation(
+    frame: &IrFrame,
+    mode: RotationMode,
+    preferred: Option<FrameRotation>,
+) -> IrFrame {
+    let rotation = match mode {
+        RotationMode::Fixed(rotation) => rotation,
+        RotationMode::Auto => preferred.unwrap_or(FrameRotation::Normal),
+    };
+    frame.rotated(rotation)
 }
 
 /// Sleep in slices so shutdown is noticed promptly.

@@ -250,6 +250,11 @@ fn build_ui(app: &libadwaita::Application) {
         &config.detector_model_path(),
         config.detector_threshold(),
         &config.device(),
+        config
+            .rotation()
+            .unwrap_or(face_auth_core::capture::RotationMode::Fixed(
+                face_auth_core::capture::FrameRotation::Normal,
+            )),
     );
 
     let state = Rc::new(GuiState {

@@ -1,8 +1,8 @@
-use image::DynamicImage;
+use image::{DynamicImage, ImageBuffer, Luma};
 use tract_ndarray::s;
 use tract_onnx::prelude::*;
 
-use crate::capture::IrFrame;
+use crate::capture::{FrameRotation, IrFrame, RotationMode};
 
 // Frame-quality gates, expressed in 8-bit-equivalent units so the numbers can
 // be compared against what `cargo run --example frame-stats` prints.
@@ -107,6 +107,46 @@ impl FaceDetector {
 
         Ok(max_face >= self.threshold)
     }
+
+    /// Detect a face, trying quarter turns when the sensor is mounted sideways.
+    ///
+    /// Returns the oriented frame that produced the detection, and remembers
+    /// which way up it was so the next frame tries that rotation first.
+    pub fn detect_with_rotation(
+        &mut self,
+        frame: &IrFrame,
+        mode: RotationMode,
+        preferred: &mut Option<FrameRotation>,
+    ) -> anyhow::Result<Option<IrFrame>> {
+        let mut rotations = FrameRotation::ALL;
+        let count = match mode {
+            RotationMode::Auto => {
+                if let Some(rotation) = *preferred {
+                    if let Some(index) = rotations.iter().position(|item| *item == rotation) {
+                        rotations.swap(0, index);
+                    }
+                }
+                rotations.len()
+            }
+            RotationMode::Fixed(rotation) => {
+                rotations[0] = rotation;
+                1
+            }
+        };
+
+        for rotation in rotations.into_iter().take(count) {
+            let candidate = frame.rotated(rotation);
+            if self.detect(&candidate)? {
+                if *preferred != Some(rotation) {
+                    tracing::debug!(degrees = rotation.degrees(), "face orientation");
+                }
+                *preferred = Some(rotation);
+                return Ok(Some(candidate));
+            }
+        }
+
+        Ok(None)
+    }
 }
 
 /// Cheap "is this frame worth running inference on" check.
@@ -156,12 +196,23 @@ fn preprocess_for_detector(frame: &IrFrame) -> anyhow::Result<tract_ndarray::Arr
     let img_buffer = crate::preprocess::frame_to_luma16(frame)?;
 
     let dynamic_img = DynamicImage::ImageLuma16(img_buffer);
-    let resized = dynamic_img.resize_exact(
+    // Letterbox rather than stretch: a camera mounted sideways swaps the frame
+    // dimensions, and distorting the face to fit costs detections.
+    let resized = dynamic_img.resize(
         DETECTOR_WIDTH as u32,
         DETECTOR_HEIGHT as u32,
         image::imageops::FilterType::Lanczos3,
     );
-    let rgb = resized.to_rgb8();
+    let resized = resized.to_luma16();
+    let mut canvas = ImageBuffer::from_pixel(
+        DETECTOR_WIDTH as u32,
+        DETECTOR_HEIGHT as u32,
+        Luma([0]),
+    );
+    let offset_x = (DETECTOR_WIDTH as u32 - resized.width()) / 2;
+    let offset_y = (DETECTOR_HEIGHT as u32 - resized.height()) / 2;
+    image::imageops::overlay(&mut canvas, &resized, i64::from(offset_x), i64::from(offset_y));
+    let rgb = DynamicImage::ImageLuma16(canvas).to_rgb8();
 
     let mut array =
         tract_ndarray::Array3::<f32>::zeros((3, DETECTOR_HEIGHT, DETECTOR_WIDTH));
