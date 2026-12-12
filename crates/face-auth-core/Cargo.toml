@@ -14,7 +14,6 @@ config = { workspace = true }
 dirs = { workspace = true }
 byteorder = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
