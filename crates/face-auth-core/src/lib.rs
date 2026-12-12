@@ -4,6 +4,7 @@ pub mod detector;
 pub mod error;
 pub mod inference;
 pub mod preprocess;
+mod scrfd;
 pub mod storage;
 pub mod user;
 pub mod verify;
@@ -68,6 +69,20 @@ where
     }
 }
 
+/// Treat an unusable but detected face (cropped at the frame edge, landmarks
+/// too close) as "no face this frame" rather than aborting the scan.
+fn usable_scan_frame(
+    result: Result<Option<crate::capture::IrFrame>>,
+) -> Result<Option<crate::capture::IrFrame>> {
+    match result {
+        Err(error) if error.is::<scrfd::UnusableFaceFrame>() => {
+            tracing::debug!(error = %error, "skipping unusable face frame");
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 pub struct FaceAuth {
     config: FaceAuthConfig,
     encoder: FaceEncoder,
@@ -81,7 +96,7 @@ impl FaceAuth {
         config.validate()?;
         let rotation_mode = config.rotation()?;
         let encoder = FaceEncoder::new(&config.model_path())?;
-        let detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
+        let detector = FaceDetector::from_config(&config, config.detector_threshold())?;
         Ok(Self {
             config,
             encoder,
@@ -118,7 +133,7 @@ impl FaceAuth {
         let mut frame = frame;
         crate::preprocess::histogram_equalize(&mut frame);
 
-        let Some(frame) = self.detector.detect_with_rotation(
+        let Some(frame) = self.detector.prepare_with_rotation(
             &frame,
             self.rotation_mode,
             &mut self.preferred_rotation,
@@ -243,11 +258,11 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            let Some(frame) = self.detector.detect_with_rotation(
+            let Some(frame) = usable_scan_frame(self.detector.prepare_with_rotation(
                 &frame,
                 self.rotation_mode,
                 &mut self.preferred_rotation,
-            )? else {
+            ))? else {
                 report_status(ScanStatus::NoFace);
                 if !nap(deadline) {
                     return Ok(ScanOutcome::Canceled);
@@ -306,7 +321,7 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            let Some(frame) = self.detector.detect_with_rotation(
+            let Some(frame) = self.detector.prepare_with_rotation(
                 &frame,
                 self.rotation_mode,
                 &mut self.preferred_rotation,

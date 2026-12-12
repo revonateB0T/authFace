@@ -70,7 +70,16 @@ fn camera_choices(
 }
 
 fn build_ui(app: &libadwaita::Application) {
-    let config = face_auth_core::FaceAuthConfig::load().unwrap_or_default();
+    // Refuse to start on an unreadable config: silently falling back would
+    // show a legacy preview while authentication uses the aligned pipeline.
+    let config = match face_auth_core::FaceAuthConfig::load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("cannot read face-auth config: {error}");
+            app.quit();
+            return;
+        }
+    };
     let config_path = config_path();
 
     // The authentication path will not accept a threshold looser than the

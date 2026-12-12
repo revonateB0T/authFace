@@ -3,6 +3,8 @@ use tract_ndarray::s;
 use tract_onnx::prelude::*;
 
 use crate::capture::{FrameRotation, IrFrame, RotationMode};
+use crate::config::{FaceAuthConfig, Pipeline};
+use crate::scrfd::{self, Face, Scrfd};
 
 // Frame-quality gates, expressed in 8-bit-equivalent units so the numbers can
 // be compared against what `cargo run --example frame-stats` prints.
@@ -53,9 +55,15 @@ impl std::fmt::Display for FrameQuality {
 const DETECTOR_WIDTH: usize = 320;
 const DETECTOR_HEIGHT: usize = 240;
 
+enum Backend {
+    UltraLight(TypedRunnableModel<TypedModel>),
+    Scrfd(Scrfd),
+}
+
 pub struct FaceDetector {
-    model: TypedRunnableModel<TypedModel>,
+    backend: Backend,
     threshold: f32,
+    faces: Vec<Face>,
 }
 
 impl FaceDetector {
@@ -63,28 +71,60 @@ impl FaceDetector {
         if !std::path::Path::new(model_path).exists() {
             anyhow::bail!("face detector model not found at {model_path}");
         }
-        // The input fact is required before optimisation: without a concrete
-        // shape the graph stays symbolic and tract cannot lower it.
-        let model = onnx()
-            .model_for_path(model_path)?
-            .with_input_fact(
-                0,
-                InferenceFact::dt_shape(
-                    f32::datum_type(),
-                    tvec!(1, 3, DETECTOR_HEIGHT, DETECTOR_WIDTH),
-                ),
-            )?
-            .into_optimized()?
-            .into_runnable()?;
-        Ok(Self { model, threshold })
+        let model = onnx().model_for_path(model_path)?;
+        let backend = match model.output_outlets()?.len() {
+            9 => Backend::Scrfd(Scrfd::new(model_path, threshold)?),
+            2 => Backend::UltraLight(
+                // The input fact is required before optimisation: without a
+                // concrete shape the graph stays symbolic and tract cannot
+                // lower it.
+                model
+                    .with_input_fact(
+                        0,
+                        InferenceFact::dt_shape(
+                            f32::datum_type(),
+                            tvec!(1, 3, DETECTOR_HEIGHT, DETECTOR_WIDTH),
+                        ),
+                    )?
+                    .into_optimized()?
+                    .into_runnable()?,
+            ),
+            count => anyhow::bail!("unsupported face detector model: {count} outputs"),
+        };
+        Ok(Self {
+            backend,
+            threshold,
+            faces: Vec::new(),
+        })
+    }
+
+    /// Build the detector the configured pipeline requires, refusing a model
+    /// that would silently produce templates in the wrong geometry.
+    pub fn from_config(config: &FaceAuthConfig, threshold: f32) -> anyhow::Result<Self> {
+        let detector = Self::new(&config.detector_model_path(), threshold)?;
+        anyhow::ensure!(
+            matches!(&detector.backend, Backend::Scrfd(_))
+                == (config.pipeline() == Pipeline::AlignedV1),
+            "detector model does not match the configured pipeline"
+        );
+        Ok(detector)
     }
 
     pub fn detect(&mut self, frame: &IrFrame) -> anyhow::Result<bool> {
+        self.faces.clear();
+        let model = match &mut self.backend {
+            Backend::Scrfd(detector) => {
+                self.faces = detector.detect(frame)?;
+                return Ok(!self.faces.is_empty());
+            }
+            Backend::UltraLight(model) => model,
+        };
+
         let input = preprocess_for_detector(frame)?;
         let mut input = input.into_dyn();
         input.insert_axis_inplace(tract_ndarray::Axis(0));
         let input_tensor = Tensor::from(input).into_tvalue();
-        let result = self.model.run(tvec!(input_tensor))?;
+        let result = model.run(tvec!(input_tensor))?;
 
         let scores = result[0].to_array_view::<f32>()?;
 
@@ -134,18 +174,55 @@ impl FaceDetector {
             }
         };
 
+        // SCRFD scores sideways faces low; in auto mode compare every quarter
+        // turn and keep the best-scoring one.
+        let search_all = matches!(&self.backend, Backend::Scrfd(_));
+        let mut best: Option<(f32, FrameRotation, IrFrame, Vec<Face>)> = None;
         for rotation in rotations.into_iter().take(count) {
             let candidate = frame.rotated(rotation);
             if self.detect(&candidate)? {
-                if *preferred != Some(rotation) {
-                    tracing::debug!(degrees = rotation.degrees(), "face orientation");
+                let score = self.faces.first().map_or(1.0, |face| face.score);
+                if best.as_ref().is_none_or(|item| score > item.0) {
+                    best = Some((score, rotation, candidate, self.faces.clone()));
                 }
-                *preferred = Some(rotation);
-                return Ok(Some(candidate));
+                if !search_all {
+                    break;
+                }
             }
         }
 
+        if let Some((_, rotation, frame, faces)) = best {
+            if *preferred != Some(rotation) {
+                tracing::debug!(degrees = rotation.degrees(), "face orientation");
+            }
+            *preferred = Some(rotation);
+            self.faces = faces;
+            return Ok(Some(frame));
+        }
         Ok(None)
+    }
+
+    /// Detect, then crop and align the face into the encoder's geometry.
+    ///
+    /// The Ultra-Light pipeline returns the oriented frame unchanged; SCRFD
+    /// returns the 112x112 five-point aligned crop the ArcFace encoder wants.
+    pub fn prepare_with_rotation(
+        &mut self,
+        frame: &IrFrame,
+        mode: RotationMode,
+        preferred: &mut Option<FrameRotation>,
+    ) -> anyhow::Result<Option<IrFrame>> {
+        let Some(frame) = self.detect_with_rotation(frame, mode, preferred)? else {
+            return Ok(None);
+        };
+        if matches!(&self.backend, Backend::Scrfd(_)) {
+            anyhow::ensure!(
+                self.faces.len() == 1,
+                "multiple faces in frame; face the camera alone"
+            );
+            return Ok(Some(scrfd::align(&frame, &self.faces[0].landmarks)?));
+        }
+        Ok(Some(frame))
     }
 }
 

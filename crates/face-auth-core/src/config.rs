@@ -9,6 +9,15 @@ use crate::capture::{FrameRotation, RotationMode};
 
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/face-auth.toml";
 
+/// Which recognition pipeline the stored templates belong to.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Pipeline {
+    #[default]
+    Legacy,
+    AlignedV1,
+}
+
 /// Default embeddings location. Must stay root-owned and 0700 — see deploy.sh.
 pub const DEFAULT_EMBEDDINGS_DIR: &str = "/var/lib/face-auth";
 
@@ -38,6 +47,8 @@ pub struct FaceAuthConfig {
     pub scan_duration_ms: Option<u64>,
     pub scan_interval_ms: Option<u64>,
     pub rotation: Option<String>,
+    pub pipeline: Option<Pipeline>,
+    pub alignment_model_path: Option<String>,
 }
 
 impl Default for FaceAuthConfig {
@@ -53,6 +64,8 @@ impl Default for FaceAuthConfig {
             scan_duration_ms: Some(5000),
             scan_interval_ms: Some(0),
             rotation: None,
+            pipeline: None,
+            alignment_model_path: None,
         }
     }
 }
@@ -262,13 +275,29 @@ impl FaceAuthConfig {
     }
 
     pub fn embeddings_dir(&self) -> PathBuf {
-        self.embeddings_dir
+        let directory = self
+            .embeddings_dir
             .clone()
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_EMBEDDINGS_DIR))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_EMBEDDINGS_DIR));
+        if self.pipeline() == Pipeline::AlignedV1 {
+            directory.join("aligned-v1")
+        } else {
+            directory
+        }
+    }
+
+    pub fn pipeline(&self) -> Pipeline {
+        self.pipeline.unwrap_or_default()
     }
 
     pub fn detector_model_path(&self) -> String {
+        if self.pipeline() == Pipeline::AlignedV1 {
+            return self
+                .alignment_model_path
+                .clone()
+                .unwrap_or_else(|| default_model_file("det_500m.onnx"));
+        }
         self.detector_model_path
             .clone()
             .unwrap_or_else(|| default_model_file("version-slim-320.onnx"))
@@ -524,5 +553,41 @@ mod tests {
         );
         config.rotation = Some("sideways".to_string());
         assert!(config.rotation().is_err());
+    }
+
+    #[test]
+    fn aligned_pipeline_is_opt_in_and_uses_its_own_store() {
+        let mut config = FaceAuthConfig::default();
+        config.embeddings_dir = Some("/data/faces".into());
+        config.detector_model_path = Some("/models/legacy.onnx".into());
+        assert_eq!(config.pipeline(), Pipeline::Legacy);
+        assert_eq!(config.embeddings_dir(), PathBuf::from("/data/faces"));
+        assert_eq!(config.detector_model_path(), "/models/legacy.onnx");
+
+        config.pipeline = Some(Pipeline::AlignedV1);
+        assert_eq!(
+            config.embeddings_dir(),
+            PathBuf::from("/data/faces/aligned-v1")
+        );
+        assert_eq!(
+            config.detector_model_path(),
+            default_model_file("det_500m.onnx")
+        );
+
+        let parsed: FaceAuthConfig = Config::builder()
+            .set_override("pipeline", "aligned-v1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(parsed.pipeline(), Pipeline::AlignedV1);
+        assert!(Config::builder()
+            .set_override("pipeline", "typo")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<FaceAuthConfig>()
+            .is_err());
     }
 }

@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 tract-onnx = { workspace = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
 tract-core = { version = "0.21", package = "tract-core" }
 image = { workspace = true }
 anyhow = { workspace = true }
