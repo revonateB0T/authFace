@@ -8,6 +8,7 @@ use anyhow::Result;
 // NOTE: This module is x86_64-only. ioctl numbers and struct layouts are ABI-dependent.
 // For ARM/aarch64 support, replace with the `v4l` or `v4l2-sys` crates.
 const VIDIOC_G_FMT: u64 = 0xc0d05604;
+const VIDIOC_S_FMT: u64 = 0xc0d05605;
 const VIDIOC_REQBUFS: u64 = 0xc0145608;
 const VIDIOC_QUERYBUF: u64 = 0xc0585609;
 const VIDIOC_QBUF: u64 = 0xc058560f;
@@ -19,9 +20,16 @@ const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
 
 /// v4l2_fourcc('G','R','E','Y') — 8-bit greyscale, what Windows Hello IR
-/// sensors expose. The capture path widens each byte to u16 directly, so any
-/// other format (YUYV, MJPEG) would be fed to the model as noise.
+/// sensors expose.
 const V4L2_PIX_FMT_GREY: u32 = 0x5945_5247;
+
+/// v4l2_fourcc('Y','U','Y','V') — packed 4:2:2, the raw format ordinary UVC
+/// webcams offer. Only the luma bytes are used.
+const V4L2_PIX_FMT_YUYV: u32 = 0x5659_5559;
+
+/// Geometry requested when an RGB webcam has to be switched off MJPEG.
+const RGB_FALLBACK_WIDTH: u32 = 640;
+const RGB_FALLBACK_HEIGHT: u32 = 480;
 
 /// Refuse implausible geometry from `G_FMT` before it sizes an allocation.
 const MAX_DIMENSION: u32 = 8192;
@@ -55,6 +63,59 @@ fn make_v4l2_format(type_: u32, width: u32, height: u32, pixelformat: u32) -> v4
     pix.height = height;
     pix.pixelformat = pixelformat;
     fmt
+}
+
+fn read_pix_format(fmt: &v4l2_format) -> (u32, u32, u32, u32) {
+    let pix: &v4l2_pix_format = unsafe { &*(fmt.raw.as_ptr() as *const v4l2_pix_format) };
+    (pix.width, pix.height, pix.pixelformat, pix.bytesperline)
+}
+
+/// Convert one driver buffer into 8-bit samples widened to u16.
+///
+/// GREY rows carry one luma byte per pixel; YUYV rows carry Y0 U Y1 V, so
+/// every second byte is luma. `stride` may be larger than the row itself.
+fn frame_from_bytes(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    stride: usize,
+    bytes: &[u8],
+) -> Result<Vec<u16>> {
+    let width = width as usize;
+    let height = height as usize;
+    let row_bytes = match format {
+        PixelFormat::Grey => width,
+        PixelFormat::Yuyv => width * 2,
+    };
+    if stride < row_bytes {
+        anyhow::bail!("row stride {stride} is too short for {width} pixels in {format:?}");
+    }
+    let needed = stride
+        .checked_mul(height)
+        .ok_or_else(|| anyhow::anyhow!("frame size overflows"))?;
+    if bytes.len() < needed {
+        anyhow::bail!(
+            "short frame: got {} bytes, expected at least {} for {}x{} {:?}",
+            bytes.len(),
+            needed,
+            width,
+            height,
+            format
+        );
+    }
+
+    let mut data = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let start = y * stride;
+        let row = &bytes[start..start + row_bytes];
+        match format {
+            PixelFormat::Grey => data.extend(row.iter().map(|&b| (b as u16) * 257)),
+            PixelFormat::Yuyv => {
+                data.extend(row.chunks_exact(2).map(|pair| (pair[0] as u16) * 257));
+            }
+        }
+    }
+    Ok(data)
 }
 
 #[repr(C)]
@@ -200,7 +261,15 @@ pub struct Camera {
     buffers: Vec<MappedBuffer>,
     width: u32,
     height: u32,
+    format: PixelFormat,
+    bytes_per_line: usize,
     stream_on: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PixelFormat {
+    Grey,
+    Yuyv,
 }
 
 unsafe impl Send for Camera {}
@@ -211,40 +280,83 @@ impl Camera {
             .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", device_path, e))?;
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        // Query current format instead of setting it.
-        // VIDIOC_S_FMT triggers sensor init on IR cameras (~2s delay).
-        // The camera is already configured correctly, so G_FMT is instant.
+        // Query the current format first: VIDIOC_S_FMT triggers sensor init on
+        // IR cameras (~2 s delay), and they already come up as GREY. Only
+        // ordinary webcams, which usually default to MJPEG, are switched to
+        // raw YUYV.
         let mut fmt = make_v4l2_format(V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, 0);
         ioctl(fd.as_raw_fd(), VIDIOC_G_FMT, &mut fmt as *mut _ as *mut c_void)?;
-        let pix: &v4l2_pix_format = unsafe { &*(fmt.raw.as_ptr() as *const v4l2_pix_format) };
-        let width = pix.width;
-        let height = pix.height;
-        let pixelformat = pix.pixelformat;
+        let (mut width, mut height, mut pixelformat, mut bytes_per_line) = read_pix_format(&fmt);
 
-        // Validate what the driver reports rather than assuming it. Pointed at
-        // an ordinary RGB webcam this would otherwise silently reinterpret
-        // YUYV or MJPEG bytes as greyscale and compare the noise against a
-        // real template.
-        if pixelformat != V4L2_PIX_FMT_GREY {
-            let fourcc: String = pixelformat
-                .to_le_bytes()
-                .iter()
-                .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
-                .collect();
-            return Err(anyhow::anyhow!(
-                "{} reports pixel format '{}' ({:#010x}); this tool requires raw 8-bit GREY \
-                 from an IR sensor",
-                device_path,
-                fourcc,
-                pixelformat
-            ));
+        if pixelformat != V4L2_PIX_FMT_GREY && pixelformat != V4L2_PIX_FMT_YUYV {
+            let mut requested = make_v4l2_format(
+                V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                RGB_FALLBACK_WIDTH,
+                RGB_FALLBACK_HEIGHT,
+                V4L2_PIX_FMT_YUYV,
+            );
+            if ioctl(
+                fd.as_raw_fd(),
+                VIDIOC_S_FMT,
+                &mut requested as *mut _ as *mut c_void,
+            )
+            .is_ok()
+            {
+                ioctl(fd.as_raw_fd(), VIDIOC_G_FMT, &mut fmt as *mut _ as *mut c_void)?;
+                (width, height, pixelformat, bytes_per_line) = read_pix_format(&fmt);
+            }
         }
+
+        let format = match pixelformat {
+            V4L2_PIX_FMT_GREY => PixelFormat::Grey,
+            V4L2_PIX_FMT_YUYV => PixelFormat::Yuyv,
+            _ => {
+                let fourcc: String = pixelformat
+                    .to_le_bytes()
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+                    .collect();
+                return Err(anyhow::anyhow!(
+                    "{} reports pixel format '{}' ({:#010x}); this tool requires GREY \
+                     (IR sensor) or YUYV (RGB webcam)",
+                    device_path,
+                    fourcc,
+                    pixelformat
+                ));
+            }
+        };
+
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(anyhow::anyhow!(
                 "{} reports implausible frame geometry {}x{}",
                 device_path,
                 width,
                 height
+            ));
+        }
+
+        let minimum_stride = match format {
+            PixelFormat::Grey => width as usize,
+            PixelFormat::Yuyv => width as usize * 2,
+        };
+        let bytes_per_line = if bytes_per_line == 0 {
+            minimum_stride
+        } else {
+            bytes_per_line as usize
+        };
+        if bytes_per_line < minimum_stride {
+            let fourcc: String = pixelformat
+                .to_le_bytes()
+                .iter()
+                .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+                .collect();
+            return Err(anyhow::anyhow!(
+                "{} reports a row stride of {} bytes, too short for {}x{} format '{}'",
+                device_path,
+                bytes_per_line,
+                width,
+                height,
+                fourcc
             ));
         }
 
@@ -292,7 +404,15 @@ impl Camera {
             buffers.push(MappedBuffer { ptr, length });
         }
 
-        Ok(Self { fd, buffers, width, height, stream_on: false })
+        Ok(Self {
+            fd,
+            buffers,
+            width,
+            height,
+            format,
+            bytes_per_line,
+            stream_on: false,
+        })
     }
 
     pub fn capture_frame(&mut self, timeout_ms: i32) -> Result<IrFrame> {
@@ -357,21 +477,17 @@ impl Camera {
             );
         }
         let data_slice = unsafe { std::slice::from_raw_parts(mapped.ptr as *const u8, bytes_used) };
-        let data: Vec<u16> = data_slice.iter().map(|&b| (b as u16) * 257).collect();
+        let converted = frame_from_bytes(
+            self.format,
+            self.width,
+            self.height,
+            self.bytes_per_line,
+            data_slice,
+        );
 
         // Hand the buffer straight back so the ring stays full.
         let _ = ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut buf as *mut _ as *mut c_void);
-
-        let expected = self.width as usize * self.height as usize;
-        if data.len() < expected {
-            return Err(anyhow::anyhow!(
-                "short frame: got {} bytes, expected {} for {}x{} GREY",
-                data.len(),
-                expected,
-                self.width,
-                self.height
-            ));
-        }
+        let data = converted?;
 
         Ok(IrFrame { data, width: self.width, height: self.height })
     }
@@ -578,5 +694,30 @@ mod tests {
         let rotated = frame().rotated(FrameRotation::Clockwise270);
         assert_eq!((rotated.width, rotated.height), (3, 2));
         assert_eq!(rotated.data, vec![2, 4, 6, 1, 3, 5]);
+    }
+
+    #[test]
+    fn grey_rows_respect_the_driver_stride() {
+        let data = frame_from_bytes(PixelFormat::Grey, 2, 2, 4, &[1, 2, 9, 9, 3, 4, 9, 9]).unwrap();
+        assert_eq!(data, vec![257, 514, 771, 1028]);
+    }
+
+    #[test]
+    fn yuyv_uses_only_the_luma_bytes() {
+        let data = frame_from_bytes(
+            PixelFormat::Yuyv,
+            2,
+            2,
+            8,
+            &[10, 128, 20, 64, 0, 0, 0, 0, 30, 128, 40, 64, 0, 0, 0, 0],
+        )
+        .unwrap();
+        assert_eq!(data, vec![10 * 257, 20 * 257, 30 * 257, 40 * 257]);
+    }
+
+    #[test]
+    fn short_buffers_are_rejected() {
+        assert!(frame_from_bytes(PixelFormat::Yuyv, 2, 1, 4, &[1, 2, 3]).is_err());
+        assert!(frame_from_bytes(PixelFormat::Grey, 2, 1, 1, &[1, 2]).is_err());
     }
 }
